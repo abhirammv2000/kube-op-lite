@@ -1,13 +1,12 @@
 # Kube-Op-Lite
 
-A lightweight Kubernetes **operator** written in Go that manages a custom resource
+A small Kubernetes **operator** written in Go that manages a custom resource
 called `GpuWorkload`. Creating a `GpuWorkload` causes a controller to reconcile it
 into real Kubernetes **Deployments** and **Services**, track its lifecycle through
 defined phases, and enforce validation rules via **admission webhooks**.
 
-It mirrors the patterns NVIDIA's GPU Operator uses — CRDs, controllers,
-reconciliation loops, owner-reference lifecycle automation — in a self-contained,
-locally-runnable form.
+It uses the same patterns as NVIDIA's GPU Operator (CRDs, controllers, reconcile
+loops, owner references for cleanup) in a form that runs on a laptop.
 
 GPU requests are **real scheduler resources**: pods ask for `nvidia.com/gpu`, Kind nodes
 advertise fake GPU capacity, and `priority` maps to PriorityClasses, so the stock
@@ -38,7 +37,7 @@ No GPU hardware needed.
                           |                                    accepted CR
                           |                                           v
                   +-------------------------------------------------------+
-                  |   GpuWorkload controller — the reconcile loop         |
+                  |   GpuWorkload controller: the reconcile loop          |
                   |   1. read desired (spec)                              |
                   |   2. read actual (cluster)                            |
                   |   3. make them match  → create/update children       |
@@ -53,7 +52,7 @@ No GPU hardware needed.
         +-----------+           +-----------+
 ```
 
-**Core principle:** desired-state vs actual-state, loop until matched.
+The controller compares the desired state with the actual state and loops until they match.
 
 ---
 
@@ -67,7 +66,7 @@ metadata:
 spec:
   replicas: 3          # desired pod count        (min 1)
   image: nginx:1.27    # container image
-  gpuCount: 2          # nvidia.com/gpu per pod    (0–8)
+  gpuCount: 2          # nvidia.com/gpu per pod    (0 to 8)
   priority: high       # low | medium | high       (PriorityClass, enables preemption)
 ```
 
@@ -75,7 +74,7 @@ spec:
 |-------|------|-------|
 | `spec.replicas`  | int  | required, ≥ 1 |
 | `spec.image`     | string | required, non-empty |
-| `spec.gpuCount`  | int  | 0–8 (rejected if > 8) |
+| `spec.gpuCount`  | int  | 0 to 8 (rejected if > 8) |
 | `spec.priority`  | enum | `low` / `medium` / `high`, defaults to `medium` |
 
 **Status** reports `phase` (`Pending → Provisioning → Running → Draining → Terminated`),
@@ -124,7 +123,7 @@ api/v1alpha1/
   gpuworkload_webhook.go      # validating + defaulting webhooks
   zz_generated.deepcopy.go    # generated DeepCopy methods
 internal/controller/
-  gpuworkload_controller.go   # the reconcile loop (the heart)
+  gpuworkload_controller.go   # the reconcile loop
   *_test.go                   # envtest unit tests
 cmd/main.go                   # manager entrypoint
 config/
@@ -138,7 +137,7 @@ Dockerfile  Makefile  PROJECT
 
 ## Prerequisites (one-time setup)
 
-This project uses Kubebuilder, which **does not run on native Windows** — use
+This project uses Kubebuilder, which **does not run on native Windows**. Use
 **WSL2**, Linux, or macOS. On Windows 11:
 
 ```powershell
@@ -202,7 +201,7 @@ kubectl get deploy,svc -l gpu.kube-op-lite.io/workload=gpuworkload-sample
 kubectl get deploy gpuworkload-sample -o jsonpath='{.metadata.ownerReferences[0].kind}'
 ```
 
-Delete the workload — owner references cascade-delete the Deployment and Service:
+Delete the workload. Owner references cascade-delete the Deployment and Service:
 
 ```bash
 kubectl delete gpuworkload gpuworkload-sample
@@ -231,16 +230,16 @@ kubectl delete gpuworkload gpuworkload-sample
 
 ## Lifecycle automation
 
-- **Provision** — creating a `GpuWorkload` spins up a matching Deployment + Service.
-- **Upgrade** — changing `spec.image` triggers a rolling update of the child Deployment.
+- **Provision:** creating a `GpuWorkload` creates a matching Deployment and Service.
+- **Upgrade:** changing `spec.image` triggers a rolling update of the child Deployment.
   For GPU workloads (`gpuCount > 0`) the update replaces one pod at a time and never surges.
   A surge pod needs free GPUs, so on a full cluster it would stay `Pending` and the rollout
   would hang forever. The cost is that a single-replica GPU workload is briefly down while
   its pod is replaced. `make rollout-test` checks this on a Kind cluster.
-- **Drain / Terminate** — on delete, a finalizer scales the Deployment to zero and holds the
+- **Drain / Terminate:** on delete, a finalizer scales the Deployment to zero and holds the
   object in `Draining` until every pod has exited, reports `Terminated`, then releases it so
   owner-reference garbage collection removes the children.
-- **Status reporting** — the controller writes back `phase`, `availableReplicas`, and
+- **Status reporting:** the controller writes back `phase`, `availableReplicas`, and
   conditions **only when they change**, and ignores its own status-only updates
   (`GenerationChangedPredicate`), so it never wakes itself up in a loop.
 
@@ -248,8 +247,8 @@ kubectl delete gpuworkload gpuworkload-sample
 
 ## Admission webhooks
 
-- **Validating** — rejects `gpuCount > 8`, `replicas < 1`, and empty `image`.
-- **Mutating** — defaults `priority` to `medium` and `replicas` to `1` when unset.
+- **Validating:** rejects `gpuCount > 8`, `replicas < 1`, and empty `image`.
+- **Mutating:** defaults `priority` to `medium` and `replicas` to `1` when unset.
 
 Webhooks need TLS certs, so they are **disabled by default** in the Helm chart. The
 CRD's OpenAPI schema still enforces the same bounds. To enable the full webhooks:
@@ -261,20 +260,6 @@ helm upgrade --install kube-op-lite charts/kube-op-lite \
   -n kube-op-lite-system --create-namespace \
   --set webhook.enabled=true
 ```
-
----
-
-## How this maps to the skills it demonstrates
-
-| Claim | Where |
-|-------|-------|
-| Custom Kubernetes controller in Go using Kubebuilder, defining CRDs | `api/v1alpha1`, `internal/controller` |
-| Reconciliation loops and admission webhooks (GPU-operator patterns) | `gpuworkload_controller.go`, `gpuworkload_webhook.go` |
-| Packaged via Helm charts for repeatable deployment | `charts/kube-op-lite/` |
-| Cluster lifecycle automation (provision, drain, upgrade) | reconcile + finalizer |
-| GPU-aware scheduling with priority preemption | `gpuResources`, `ensurePriorityClass`, `make preemption-demo` |
-| Operator observability (Prometheus metrics) | `internal/controller/metrics.go` |
-| Validated on a local Kind/Minikube cluster | `make demo` |
 
 ---
 
@@ -307,4 +292,4 @@ reject anything I couldn't explain myself.
 
 ## License
 
-Apache 2.0 — see [LICENSE](LICENSE).
+Apache 2.0, see [LICENSE](LICENSE).
